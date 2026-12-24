@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Urbano AutoAceite</string>
+    <string name="accessibility_desc">Detecta o card de nova solicitação do Urbano Norte e executa automaticamente o gesto de pressionar o carrinho no centro e arrastar para a direita para aceitar a corrida.</string>
+</resources>

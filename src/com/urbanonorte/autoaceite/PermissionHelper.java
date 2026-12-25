@@ -36,17 +36,16 @@ public final class PermissionHelper {
         return model.startsWith("SM-G98") || model.startsWith("SM-G78") || model.contains("S20");
     }
 
+    public static boolean isXiaomi() {
+        return DeviceProfiler.detectVendor() == DeviceProfiler.VENDOR_XIAOMI;
+    }
+
+    public static String getDeviceProfileLabel(Context ctx) {
+        return DeviceProfiler.inspect(ctx, BotConfig.PERF_AUTO).getShortChipLabel();
+    }
+
     public static String getDeviceProfileLabel() {
-        String model = Build.MODEL != null ? Build.MODEL : "Android";
-        String rel = Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "?";
-        int sdk = Build.VERSION.SDK_INT;
-        if (isGalaxyS20Series()) {
-            return "Samsung S20 (" + model + ") • Android " + rel + " (API " + sdk + ") — Perfil S20 120Hz ativo";
-        }
-        if (isSamsung()) {
-            return "Samsung (" + model + ") • Android " + rel + " (API " + sdk + ")";
-        }
-        return model + " • Android " + rel + " (API " + sdk + ")";
+        return getDeviceProfileLabel(null);
     }
 
     public static boolean hasNotificationPermission(Context ctx) {
@@ -103,24 +102,65 @@ public final class PermissionHelper {
         return ready;
     }
 
+    public static Intent buildNotificationSettingsIntent(Context ctx) {
+        Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+        intent.putExtra(Settings.EXTRA_APP_PACKAGE, ctx.getPackageName());
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        return intent;
+    }
+
+    public static Intent buildOverlaySettingsIntent(Context ctx) {
+        String pkg = ctx.getPackageName();
+        Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + pkg));
+        attachHighlightExtra(intent, pkg);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        return intent;
+    }
+
+    public static Intent buildAppDetailsIntent(Context ctx) {
+        Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + ctx.getPackageName()));
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        return intent;
+    }
+
+    public static Intent buildBestAccessibilityIntent(Context ctx) {
+        String pkg = ctx.getPackageName();
+        String componentKey = pkg + "/" + UrbanoAccessibilityService.class.getName();
+        if (isSamsung()) {
+            Intent samsungIntent = new Intent("com.samsung.accessibility.installed_service");
+            attachHighlightExtra(samsungIntent, componentKey);
+            samsungIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try {
+                if (ctx.getPackageManager().resolveActivity(samsungIntent, 0) != null) {
+                    return samsungIntent;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+        attachHighlightExtra(intent, componentKey);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        return intent;
+    }
+
+    public static Intent buildSecuritySettingsIntent(Context ctx) {
+        Intent intent = new Intent(Settings.ACTION_SECURITY_SETTINGS);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        return intent;
+    }
+
     public static void openNotificationSettings(Context ctx) {
         try {
-            Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
-            intent.putExtra(Settings.EXTRA_APP_PACKAGE, ctx.getPackageName());
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(intent);
+            ctx.startActivity(buildNotificationSettingsIntent(ctx));
         } catch (Throwable t) {
             openAppDetailsSettings(ctx);
         }
     }
 
     public static void openOverlaySettings(Context ctx) {
-        String pkg = ctx.getPackageName();
         try {
-            Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + pkg));
-            attachHighlightExtra(intent, pkg);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(intent);
+            ctx.startActivity(buildOverlaySettingsIntent(ctx));
         } catch (Throwable t) {
             try {
                 Intent fallback = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION);
@@ -143,6 +183,13 @@ public final class PermissionHelper {
         } catch (Throwable ignored) {
         }
         try {
+            Intent details = buildAppDetailsIntent(ctx);
+            attachHighlightExtra(details, "battery");
+            ctx.startActivity(details);
+            return;
+        } catch (Throwable ignored) {
+        }
+        try {
             Intent intent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(intent);
@@ -155,22 +202,49 @@ public final class PermissionHelper {
     public static void openAccessibilitySettings(Context ctx) {
         String pkg = ctx.getPackageName();
         String componentKey = pkg + "/" + UrbanoAccessibilityService.class.getName();
+        if (isSamsung()) {
+            try {
+                Intent samsungIntent = new Intent("com.samsung.accessibility.installed_service");
+                attachHighlightExtra(samsungIntent, componentKey);
+                samsungIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(samsungIntent);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
         try {
             Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
             attachHighlightExtra(intent, componentKey);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(intent);
+            return;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Intent fallback = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(fallback);
         } catch (Throwable t) {
             openAppDetailsSettings(ctx);
         }
     }
 
+    public static void openSecuritySettings(Context ctx) {
+        try {
+            ctx.startActivity(buildSecuritySettingsIntent(ctx));
+        } catch (Throwable t) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_SETTINGS);
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(fallback);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     public static void openAppDetailsSettings(Context ctx) {
         try {
-            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.parse("package:" + ctx.getPackageName()));
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(intent);
+            ctx.startActivity(buildAppDetailsIntent(ctx));
         } catch (Throwable ignored) {
         }
     }

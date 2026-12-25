@@ -59,6 +59,7 @@ public class RideDetectorTest {
         check(r6.startXNorm >= 0.45f && r6.startXNorm <= 0.55f, "play_6 startXNorm em [0.45..0.55], obtido=" + r6.startXNorm);
         check(r6.startYNorm >= 0.85f && r6.startYNorm <= 0.91f, "play_6 startYNorm em [0.85..0.91], obtido=" + r6.startYNorm);
         check(r6.endXNorm >= 0.85f && r6.endXNorm <= 0.92f, "play_6 endXNorm em [0.85..0.92] (Edge Panel S20), obtido=" + r6.endXNorm);
+        check(r6.declineXNorm >= 0.085f && r6.declineXNorm <= 0.22f, "play_6 declineXNorm seguro em [0.085..0.22], obtido=" + r6.declineXNorm);
 
         // 2. Teste positivo em resolucao S20 otimizada (320x704 multiplo de 16) + slice-copy
         byte[] p6_s20 = Files.readAllBytes(Path.of(dir, "play_6_320x704.rgba"));
@@ -121,24 +122,28 @@ public class RideDetectorTest {
             check(!resEye.detected, neg + " (Eye Comfort Shield) NAO pode gerar falso positivo");
         }
 
-        // 8. Teste RideFilterParser
+        // 8. Teste RideFilterParser (valor, distancia, pagamento e categorias)
         List<RideFilterParser.TextItem> items = Arrays.asList(
                 new RideFilterParser.TextItem("R$ 35.00", 0.06f, 0.10f),
                 new RideFilterParser.TextItem("Nova solicitação", 0.47f, 0.51f),
                 new RideFilterParser.TextItem("R$ 35,90", 0.51f, 0.56f),
                 new RideFilterParser.TextItem("50m", 0.58f, 0.61f),
                 new RideFilterParser.TextItem("1.4x", 0.58f, 0.61f),
+                new RideFilterParser.TextItem("Comum", 0.77f, 0.80f),
+                new RideFilterParser.TextItem("Dinheiro", 0.77f, 0.80f),
+                new RideFilterParser.TextItem("Via central", 0.77f, 0.80f),
                 new RideFilterParser.TextItem("Aceitar", 0.90f, 0.93f)
         );
         RideFilterParser.RideInfo info = RideFilterParser.parseItems(items);
-        System.out.println("Parser info: " + info.rawSummary + " keywords=" + info.hasRequestKeywords);
+        System.out.println("Parser info: " + info.rawSummary + " keywords=" + info.hasRequestKeywords + " cash=" + info.isCashPayment);
         check(info.priceReais != null && Math.abs(info.priceReais - 35.90) < 0.01, "Parser deve extrair 35.90 (nao 35.00)");
         check(info.pickupDistKm != null && Math.abs(info.pickupDistKm - 0.05) < 0.001, "Parser deve extrair 0.05 km de 50m");
+        check(info.isCashPayment && "Dinheiro".equals(info.paymentMethod), "Parser deve detectar pagamento em Dinheiro");
         check(info.hasRequestKeywords, "Parser deve reconhecer keywords");
 
         StringBuilder reason = new StringBuilder();
         check(RideFilterParser.shouldAccept(info,
-                new RideFilterParser.FilterSettings(true, true, 99.0, true, 0.01, true), reason),
+                new RideFilterParser.FilterSettings(true, true, 99.0, true, 0.01, true, true, "Via central", true), reason),
                 "Modo turbo deve aceitar sempre");
         reason.setLength(0);
         check(!RideFilterParser.shouldAccept(info,
@@ -149,9 +154,29 @@ public class RideDetectorTest {
                 new RideFilterParser.FilterSettings(false, false, 10.0, true, 0.03, true), reason),
                 "Filtro maxDistKm=0.03 deve bloquear 0.05km (" + reason + ")");
         reason.setLength(0);
+        check(!RideFilterParser.shouldAccept(info,
+                new RideFilterParser.FilterSettings(false, false, 10.0, false, 5.0, true, false, "", true), reason),
+                "Filtro blockCash deve bloquear Dinheiro (" + reason + ")");
+        reason.setLength(0);
+        check(!RideFilterParser.shouldAccept(info,
+                new RideFilterParser.FilterSettings(false, false, 10.0, false, 5.0, false, true, "Via central, Entrega", true), reason),
+                "Filtro blockCategories deve bloquear Via central (" + reason + ")");
+        reason.setLength(0);
         check(RideFilterParser.shouldAccept(info,
-                new RideFilterParser.FilterSettings(false, true, 20.0, true, 1.0, true), reason),
+                new RideFilterParser.FilterSettings(false, true, 20.0, true, 1.0, false, false, "", true), reason),
                 "Filtro minPrice=20.0 e maxDistKm=1.0 deve aceitar (" + reason + ")");
+
+        // Corrida em Pix sem Via central deve passar em blockCash + blockCategories
+        RideFilterParser.RideInfo pixInfo = RideFilterParser.parseItems(Arrays.asList(
+                new RideFilterParser.TextItem("R$ 28,00", 0.51f, 0.56f),
+                new RideFilterParser.TextItem("400m", 0.58f, 0.61f),
+                new RideFilterParser.TextItem("Comum", 0.77f, 0.80f),
+                new RideFilterParser.TextItem("Pix", 0.77f, 0.80f)
+        ));
+        reason.setLength(0);
+        check(RideFilterParser.shouldAccept(pixInfo,
+                new RideFilterParser.FilterSettings(false, true, 15.0, true, 2.0, true, true, "Via central, Entrega", true), reason),
+                "Corrida Pix deve passar nos filtros de Dinheiro + Categorias (" + reason + ")");
 
         RideFilterParser.RideInfo empty = RideFilterParser.parseItems(Arrays.asList(
                 new RideFilterParser.TextItem("R$ 99,00", 0.08f, 0.11f)
@@ -160,6 +185,10 @@ public class RideDetectorTest {
         check(!RideFilterParser.shouldAccept(empty,
                 new RideFilterParser.FilterSettings(false, true, 10.0, false, 3.0, true), reason),
                 "Modo seguro deve bloquear quando nao consegue ler valor do card");
+        reason.setLength(0);
+        check(!RideFilterParser.shouldAccept(empty,
+                new RideFilterParser.FilterSettings(false, false, 0.0, false, 5.0, true, false, "", true), reason),
+                "Modo seguro deve bloquear quando blockCash ativo e pagamento nao lido (" + reason + ")");
 
         if (failures > 0) {
             System.out.println("RESULTADO FINAL: " + failures + " falha(s).");

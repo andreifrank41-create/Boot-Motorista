@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+  }
+  /* Renderizacao interna a ~65% escalada por GPU: reduz em ~2.4x o peso dos 356k poligonos mantendo 60 FPS */
+  #api-frame {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 65%;
+    height: 65%;
+    transform: scale(1.5384615);
+    transform-origin: 0 0;
+    border: 0;
+    background: transparent;
+    pointer-events: none;
+    will-change: transform;
+  }
+</style>
+<script src="https://static.sketchfab.com/api/sketchfab-viewer-1.12.1.js"></script>
+</head>
+<body>
+<iframe id="api-frame" allow="autoplay; fullscreen; xr-spatial-tracking" allowfullscreen></iframe>
+<script>
+(function() {
+  var MODEL_UID = "b881718c65cb48f093d620ba1396ff28";
+  var iframe = document.getElementById("api-frame");
+  var apiRef = null;
+  var viewerReady = false;
+  var currentTab = 0;
+  var yawOffsetDeg = 0;
+  var dashZoom = 1.0;
+
+  // Sistema de coordenadas REAL medido no modelo Tesla Model 3 (b881718c65cb48f093d620ba1396ff28):
+  // Centro do carro: [0, 0, 290]
+  // Frente = -Y | Traseira = +Y | Motorista (Esquerda) = +X | Passageiro (Direita) = -X | Cima = +Z
+  // Tela central 15" (Touchscreen): centro=[-6, -256, 323], cantos X=[+66..-78], Z=[376..270]
+  var CAR_CENTER = [0, 0, 290];
+  var DASH_CENTER = [-6, -256, 323];
+  var DASH_CORNERS = [
+    [ 66, -256, 376], // Top-Left (lado volante)
+    [-78, -256, 376], // Top-Right (lado passageiro)
+    [ 66, -256, 270], // Bottom-Left
+    [-78, -256, 270]  // Bottom-Right
+  ];
+
+  function rotateAroundCenter(pt, deg) {
+    if (!deg) return pt.slice();
+    var r = deg * Math.PI / 180.0;
+    var c = Math.cos(r);
+    var s = Math.sin(r);
+    var dx = pt[0] - CAR_CENTER[0];
+    var dy = pt[1] - CAR_CENTER[1];
+    return [
+      CAR_CENTER[0] + dx * c - dy * s,
+      CAR_CENTER[1] + dx * s + dy * c,
+      pt[2]
+    ];
+  }
+
+  function getTabPose(tabIndex) {
+    var eye, target;
+    if (tabIndex === 0) {
+      // Aba 1 (Inicio): Frente 3/4 com perspectiva elevada mostrando capô, faróis e teto
+      eye = [1280, -2120, 920];
+      target = [0, -70, 250];
+    } else if (tabIndex === 1) {
+      // Aba 2 (Regras): Zoom lateral esportivo enquadrando o perfil completo do Tesla
+      eye = [2120, -280, 510];
+      target = [0, 20, 260];
+    } else if (tabIndex === 2) {
+      // Aba 3 (Permissoes): Perspectiva 3/4 traseira dinamica
+      eye = [1420, 1920, 680];
+      target = [0, 80, 270];
+    } else {
+      // Aba 4 (Atividade): Dentro da cabine olhando 100% RETO de frente pro touchscreen central
+      var dist = 405.0 / Math.max(0.65, Math.min(1.50, dashZoom));
+      eye = [DASH_CENTER[0], DASH_CENTER[1] + dist, DASH_CENTER[2] + 12];
+      target = DASH_CENTER.slice();
+    }
+    return {
+      eye: rotateAroundCenter(eye, yawOffsetDeg),
+      target: rotateAroundCenter(target, yawOffsetDeg)
+    };
+  }
+
+  function hideAllAnnotations(api) {
+    try { api.hideAnnotationTooltip(); } catch (e) {}
+    try {
+      api.getAnnotationList(function(err, list) {
+        var count = (!err && list && list.length) ? list.length : 8;
+        for (var i = 0; i < count; i++) {
+          try { api.hideAnnotation(i); } catch (e) {}
+        }
+      });
+    } catch (e) {
+      for (var j = 0; j < 8; j++) {
+        try { api.hideAnnotation(j); } catch (e2) {}
+      }
+    }
+  }
+
+  function darkenOriginalScreenMaterial(api) {
+    try {
+      api.getMaterialList(function(err, materials) {
+        if (err || !materials) return;
+        for (var i = 0; i < materials.length; i++) {
+          var m = materials[i];
+          if (!m || !m.name) continue;
+          if (m.name.toLowerCase() === "screen") {
+            if (m.channels) {
+              if (m.channels.AlbedoPBR) {
+                m.channels.AlbedoPBR.texture = null;
+                m.channels.AlbedoPBR.color = [0.04, 0.05, 0.06];
+              }
+              if (m.channels.DiffuseColor) {
+                m.channels.DiffuseColor.texture = null;
+                m.channels.DiffuseColor.color = [0.04, 0.05, 0.06];
+              }
+              if (m.channels.EmitColor) {
+                m.channels.EmitColor.enable = false;
+                m.channels.EmitColor.factor = 0;
+              }
+            }
+            api.setMaterial(m, function() {});
+            break;
+          }
+        }
+      });
+    } catch (e) {}
+  }
+
+  function reportDashboardScreenRect() {
+    if (!viewerReady || !apiRef || currentTab !== 3 || !window.AndroidBridge) return;
+    var w = iframe.clientWidth || 1;
+    var h = iframe.clientHeight || 1;
+    var results = [];
+    var done = 0;
+
+    for (var i = 0; i < DASH_CORNERS.length; i++) {
+      (function(idx) {
+        var pt = rotateAroundCenter(DASH_CORNERS[idx], yawOffsetDeg);
+        try {
+          apiRef.getWorldToScreenCoordinates(pt, function(coord) {
+            if (coord && coord.canvasCoord && coord.canvasCoord.length >= 2) {
+              var cx = coord.canvasCoord[0];
+              var cy = coord.canvasCoord[1];
+              // Alguns WebViews retornam em pixels fisicos (DPR): normaliza se passar do clientWidth
+              var dpr = window.devicePixelRatio || 1;
+              if ((cx > w * 1.15 || cy > h * 1.15) && dpr > 1.05) {
+                cx = cx / dpr;
+                cy = cy / dpr;
+              }
+              results[idx] = [cx / w, cy / h];
+            }
+            done++;
+            if (done === DASH_CORNERS.length) {
+              var minX = 1, maxX = 0, minY = 1, maxY = 0;
+              var valid = 0;
+              for (var k = 0; k < results.length; k++) {
+                var r = results[k];
+                if (!r) continue;
+                valid++;
+                if (r[0] < minX) minX = r[0];
+                if (r[0] > maxX) maxX = r[0];
+                if (r[1] < minY) minY = r[1];
+                if (r[1] > maxY) maxY = r[1];
+              }
+              if (valid === 4 && maxX > minX + 0.15 && maxY > minY + 0.10) {
+                window.AndroidBridge.onDashboardScreenRect(minX, minY, maxX, maxY);
+              }
+            }
+          });
+        } catch (e) {
+          done++;
+        }
+      })(i);
+    }
+  }
+
+  // Transicao 100% nativa da GPU do Sketchfab (UMA chamada = 60 FPS lisos sem fila de postMessage!)
+  function moveToTab(tabIndex, immediate) {
+    currentTab = tabIndex;
+    if (!viewerReady || !apiRef) return;
+    var pose = getTabPose(tabIndex);
+    var durSec = immediate ? 0 : (tabIndex === 3 ? 0.92 : 0.72);
+    try {
+      apiRef.setCameraLookAt(pose.eye, pose.target, durSec, function() {
+        if (currentTab === 3) {
+          reportDashboardScreenRect();
+          if (window.AndroidBridge) {
+            window.AndroidBridge.onDashboardLocked(true);
+          }
+        }
+      });
+    } catch (e) {}
+  }
+
+  window.setTabCamera = function(tabIdx) {
+    moveToTab(tabIdx, false);
+  };
+
+  window.setTabCameraImmediate = function(tabIdx, yawDeg, zoom) {
+    yawOffsetDeg = yawDeg || 0;
+    dashZoom = zoom || 1.0;
+    moveToTab(tabIdx, true);
+  };
+
+  window.setYawOffset = function(deg) {
+    yawOffsetDeg = deg || 0;
+    moveToTab(currentTab, false);
+  };
+
+  window.setDashZoom = function(zoom) {
+    dashZoom = zoom || 1.0;
+    if (currentTab === 3) {
+      moveToTab(3, false);
+    }
+  };
+
+  window.setViewerPaused = function(paused) {
+    if (!apiRef || !viewerReady) return;
+    try {
+      if (paused) apiRef.pause();
+      else apiRef.play();
+    } catch (e) {}
+  };
+
+  function bootSketchfab() {
+    if (typeof Sketchfab === "undefined") {
+      if (window.AndroidBridge) window.AndroidBridge.onViewerError("offline");
+      return;
+    }
+    var client = new Sketchfab("1.12.1", iframe);
+    client.init(MODEL_UID, {
+      autostart: 1,
+      preload: 1,
+      transparent: 1,
+      dnt: 1,
+      annotations_visible: 0,
+      annotation_tooltip_visible: 0,
+      camera: 0,
+      scrollwheel: 0,
+      double_click: 0,
+      ui_controls: 0,
+      ui_infos: 0,
+      ui_stop: 0,
+      ui_watermark: 0,
+      ui_watermark_link: 0,
+      ui_inspector: 0,
+      ui_help: 0,
+      ui_settings: 0,
+      ui_vr: 0,
+      ui_fullscreen: 0,
+      ui_annotations: 0,
+      ui_hint: 0,
+      ui_ar: 0,
+      ui_fadeout: 0,
+      success: function(api) {
+        apiRef = api;
+        api.start();
+        api.addEventListener("viewerready", function() {
+          viewerReady = true;
+          try { api.setFov(44); } catch (e) {}
+          // Desliga pos-processamento pesado (bloom/SSAO/DOF) para travar 60 FPS no celular!
+          try { api.setPostProcessing({ enable: false }); } catch (e) {}
+          // Remove completamente os pins numerados (1, 2, 3, 4, 5) do modelo
+          hideAllAnnotations(api);
+          // Escurece a textura azul original da tela do Tesla para o app ficar limpo em cima dela
+          darkenOriginalScreenMaterial(api);
+          moveToTab(currentTab, true);
+          if (window.AndroidBridge) window.AndroidBridge.onViewerReady();
+        });
+      },
+      error: function() {
+        if (window.AndroidBridge) window.AndroidBridge.onViewerError("init_failed");
+      }
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootSketchfab);
+  } else {
+    bootSketchfab();
+  }
+})();
+</script>
+</body>
+</html>

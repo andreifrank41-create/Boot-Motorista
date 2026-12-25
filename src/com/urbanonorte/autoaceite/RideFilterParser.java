@@ -4,6 +4,7 @@ import android.graphics.Rect;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -35,13 +36,27 @@ public final class RideFilterParser {
         public final Double priceReais;
         public final Double pickupDistKm;
         public final Double surgeMultiplier;
+        public final String paymentMethod;
+        public final boolean isCashPayment;
+        public final List<String> normalizedTexts;
         public final boolean hasRequestKeywords;
         public final String rawSummary;
 
-        public RideInfo(Double priceReais, Double pickupDistKm, Double surgeMultiplier, boolean hasRequestKeywords, String rawSummary) {
+        public RideInfo(
+                Double priceReais,
+                Double pickupDistKm,
+                Double surgeMultiplier,
+                String paymentMethod,
+                boolean isCashPayment,
+                List<String> normalizedTexts,
+                boolean hasRequestKeywords,
+                String rawSummary) {
             this.priceReais = priceReais;
             this.pickupDistKm = pickupDistKm;
             this.surgeMultiplier = surgeMultiplier;
+            this.paymentMethod = paymentMethod;
+            this.isCashPayment = isCashPayment;
+            this.normalizedTexts = normalizedTexts != null ? normalizedTexts : Collections.emptyList();
             this.hasRequestKeywords = hasRequestKeywords;
             this.rawSummary = rawSummary;
         }
@@ -53,6 +68,9 @@ public final class RideFilterParser {
         public final double minPrice;
         public final boolean filterMaxDistEnabled;
         public final double maxDistKm;
+        public final boolean blockCashEnabled;
+        public final boolean blockCategoriesEnabled;
+        public final String blockedCategoriesCsv;
         public final boolean strictFilterOnUnreadable;
 
         public FilterSettings(
@@ -62,11 +80,28 @@ public final class RideFilterParser {
                 boolean filterMaxDistEnabled,
                 double maxDistKm,
                 boolean strictFilterOnUnreadable) {
+            this(turboMode, filterMinPriceEnabled, minPrice, filterMaxDistEnabled, maxDistKm,
+                    false, false, "", strictFilterOnUnreadable);
+        }
+
+        public FilterSettings(
+                boolean turboMode,
+                boolean filterMinPriceEnabled,
+                double minPrice,
+                boolean filterMaxDistEnabled,
+                double maxDistKm,
+                boolean blockCashEnabled,
+                boolean blockCategoriesEnabled,
+                String blockedCategoriesCsv,
+                boolean strictFilterOnUnreadable) {
             this.turboMode = turboMode;
             this.filterMinPriceEnabled = filterMinPriceEnabled;
             this.minPrice = minPrice;
             this.filterMaxDistEnabled = filterMaxDistEnabled;
             this.maxDistKm = maxDistKm;
+            this.blockCashEnabled = blockCashEnabled;
+            this.blockCategoriesEnabled = blockCategoriesEnabled;
+            this.blockedCategoriesCsv = blockedCategoriesCsv != null ? blockedCategoriesCsv : "";
             this.strictFilterOnUnreadable = strictFilterOnUnreadable;
         }
     }
@@ -75,7 +110,7 @@ public final class RideFilterParser {
 
     public static RideInfo parseItems(List<TextItem> items) {
         if (items == null || items.isEmpty()) {
-            return new RideInfo(null, null, null, false, "sem textos");
+            return new RideInfo(null, null, null, null, false, Collections.emptyList(), false, "sem textos");
         }
 
         List<TextItem> cardItems = new ArrayList<>();
@@ -96,17 +131,34 @@ public final class RideFilterParser {
         Double distPrimary = null;
         Double distFallback = null;
         Double surge = null;
+        String paymentMethod = null;
+        boolean isCash = false;
+        List<String> normalizedTexts = new ArrayList<>();
 
         for (TextItem item : cardItems) {
-            String lower = item.text.toLowerCase(Locale.ROOT);
-            if (lower.contains("nova solicitação")
-                    || lower.contains("nova solicitacao")
-                    || lower.contains("new request")
-                    || lower.contains("aceitar")
-                    || lower.contains("accept")
-                    || lower.contains("recusar")
-                    || lower.contains("decline")) {
+            String norm = normalize(item.text);
+            normalizedTexts.add(norm);
+
+            if (norm.contains("nova solicitacao")
+                    || norm.contains("new request")
+                    || norm.contains("aceitar")
+                    || norm.contains("accept")
+                    || norm.contains("recusar")
+                    || norm.contains("decline")) {
                 hasKeywords = true;
+            }
+
+            if (paymentMethod == null) {
+                if (norm.equals("dinheiro") || norm.contains("dinheiro") || norm.equals("cash") || norm.contains("especie")) {
+                    paymentMethod = "Dinheiro";
+                    isCash = true;
+                } else if (norm.contains("pix")) {
+                    paymentMethod = "Pix";
+                } else if (norm.contains("cartao") || norm.contains("credito") || norm.contains("debito") || norm.contains("card") || norm.contains("maquininha")) {
+                    paymentMethod = "Cartão";
+                } else if (norm.contains("online") || norm.contains("app") || norm.contains("voucher") || norm.contains("carteira")) {
+                    paymentMethod = "Online";
+                }
             }
 
             Matcher pm = PRICE_PATTERN.matcher(item.text);
@@ -162,11 +214,14 @@ public final class RideFilterParser {
         } else {
             sb.append("dist ?");
         }
+        if (paymentMethod != null) {
+            sb.append(" | ").append(paymentMethod);
+        }
         if (surge != null) {
             sb.append(String.format(Locale.US, " | %.1fx", surge));
         }
 
-        return new RideInfo(price, dist, surge, hasKeywords, sb.toString());
+        return new RideInfo(price, dist, surge, paymentMethod, isCash, normalizedTexts, hasKeywords, sb.toString());
     }
 
     public static boolean shouldAccept(RideInfo info, BotConfig cfg, StringBuilder reasonOut) {
@@ -176,6 +231,9 @@ public final class RideFilterParser {
                 cfg.minPrice,
                 cfg.filterMaxDistEnabled,
                 cfg.maxDistKm,
+                cfg.blockCashEnabled,
+                cfg.blockCategoriesEnabled,
+                cfg.blockedCategoriesCsv,
                 cfg.strictFilterOnUnreadable), reasonOut);
     }
 
@@ -215,6 +273,34 @@ public final class RideFilterParser {
             }
         }
 
+        if (cfg.blockCashEnabled) {
+            if (info == null || info.paymentMethod == null) {
+                if (cfg.strictFilterOnUnreadable) {
+                    if (reasonOut != null) reasonOut.append("Pagamento não lido (modo seguro)");
+                    return false;
+                }
+            } else if (info.isCashPayment) {
+                if (reasonOut != null) reasonOut.append("Dinheiro bloqueado");
+                return false;
+            }
+        }
+
+        if (cfg.blockCategoriesEnabled && cfg.blockedCategoriesCsv != null && !cfg.blockedCategoriesCsv.trim().isEmpty()) {
+            String[] terms = cfg.blockedCategoriesCsv.split("[,;\\n]");
+            if (info != null && !info.normalizedTexts.isEmpty()) {
+                for (String rawTerm : terms) {
+                    String termNorm = normalize(rawTerm);
+                    if (termNorm.isEmpty()) continue;
+                    for (String cardText : info.normalizedTexts) {
+                        if (cardText.contains(termNorm)) {
+                            if (reasonOut != null) reasonOut.append("Bloqueado: ").append(rawTerm.trim());
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
         if (reasonOut != null) {
             reasonOut.append("Aprovada nos filtros");
         }
@@ -223,7 +309,7 @@ public final class RideFilterParser {
 
     public static RideInfo extractFromAccessibility(UrbanoAccessibilityService svc, int screenHeight) {
         if (svc == null || screenHeight <= 0) {
-            return new RideInfo(null, null, null, false, "acessibilidade indisponivel");
+            return new RideInfo(null, null, null, null, false, Collections.emptyList(), false, "acessibilidade indisponivel");
         }
 
         List<TextItem> items = new ArrayList<>();
@@ -321,6 +407,12 @@ public final class RideFilterParser {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    private static String normalize(String raw) {
+        if (raw == null) return "";
+        String n = Normalizer.normalize(raw.trim().toLowerCase(Locale.ROOT), Normalizer.Form.NFD);
+        return n.replaceAll("\\p{InCombiningDiacriticalMarks}+", "");
     }
 
     private static Double parseDecimal(String raw) {

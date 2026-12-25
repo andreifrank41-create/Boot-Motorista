@@ -38,10 +38,14 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import com.urbanonorte.autoaceite.ui.InkTheme;
 
 import java.nio.ByteBuffer;
 import java.util.Locale;
@@ -65,6 +69,7 @@ public class ScreenCaptureService extends Service {
 
     private BotConfig config;
     private int cachedConfigVersion = -1;
+    private DeviceProfiler.DeviceProfile deviceProfile;
     private WindowManager windowManager;
     private MediaProjection mediaProjection;
     private VirtualDisplay virtualDisplay;
@@ -130,6 +135,8 @@ public class ScreenCaptureService extends Service {
         super.onCreate();
         config = new BotConfig(this);
         cachedConfigVersion = BotConfig.version;
+        InkTheme.setDarkMode(config.darkInkMode);
+        deviceProfile = DeviceProfiler.inspect(this, config.perfProfile);
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         BotState.addListener(stateListener);
     }
@@ -270,8 +277,11 @@ public class ScreenCaptureService extends Service {
     }
 
     private void computeCaptureSize() {
-        // Alinhamento em multiplos de 16 para eficiencia de GPU Mali-G77 / Adreno 650 (Galaxy S20).
-        int targetW = Math.min(screenWidth, 320);
+        if (deviceProfile == null) {
+            deviceProfile = DeviceProfiler.inspect(this, config != null ? config.perfProfile : BotConfig.PERF_AUTO);
+        }
+        // Alinhamento em multiplos de 16 calibrado pelo hardware real do aparelho.
+        int targetW = Math.min(screenWidth, deviceProfile.captureWidth);
         captureWidth = Math.max(192, (targetW / 16) * 16);
         int rawH = Math.round(screenHeight * (captureWidth / (float) screenWidth));
         captureHeight = Math.max(320, (rawH / 16) * 16);
@@ -302,9 +312,10 @@ public class ScreenCaptureService extends Service {
         if (virtualDisplay == null || captureHandler == null) {
             return;
         }
+        int maxImg = deviceProfile != null ? deviceProfile.maxImages : 3;
         ImageReader oldReader = imageReader;
         try {
-            ImageReader newReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 3);
+            ImageReader newReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, maxImg);
             newReader.setOnImageAvailableListener(this::onImageAvailable, captureHandler);
             virtualDisplay.resize(captureWidth, captureHeight, screenDensityDpi);
             virtualDisplay.setSurface(newReader.getSurface());
@@ -352,8 +363,10 @@ public class ScreenCaptureService extends Service {
         // Registrar callback OBRIGATORIAMENTE antes de createVirtualDisplay() no Android 14+.
         mediaProjection.registerCallback(projectionCallback, captureHandler);
 
-        // maxImages = 3 para pipeline suave em telas 120Hz (Samsung S20).
-        imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 3);
+        deviceProfile = DeviceProfiler.inspect(this, config.perfProfile);
+        computeCaptureSize();
+        int maxImg = deviceProfile.maxImages;
+        imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, maxImg);
         imageReader.setOnImageAvailableListener(this::onImageAvailable, captureHandler);
 
         virtualDisplay = mediaProjection.createVirtualDisplay(
@@ -370,6 +383,7 @@ public class ScreenCaptureService extends Service {
         BotState.armed = true;
         BotState.calibrating = false;
         BotState.captureContentVisible = true;
+        BotState.captureStartedAtMs = SystemClock.elapsedRealtime();
         BotState.addLog(String.format(Locale.US,
                 "Captura otimizada iniciada (%dx%d -> análise %dx%d).",
                 screenWidth, screenHeight, captureWidth, captureHeight));
@@ -393,6 +407,9 @@ public class ScreenCaptureService extends Service {
             if (cachedConfigVersion != cfgVer) {
                 config.reload();
                 cachedConfigVersion = cfgVer;
+                InkTheme.setDarkMode(config.darkInkMode);
+                deviceProfile = DeviceProfiler.inspect(this, config.perfProfile);
+                mainHandler.post(this::updateFloatingUi);
             }
 
             long now = SystemClock.elapsedRealtime();
@@ -408,9 +425,10 @@ public class ScreenCaptureService extends Service {
             }
 
             // Event-driven boost: se Acessibilidade sinalizou mudanca de UI, ignora throttle.
+            int effectiveInterval = deviceProfile != null ? deviceProfile.captureIntervalMs : config.captureIntervalMs;
             if (forceNextFrame) {
                 forceNextFrame = false;
-            } else if (now - lastProcessedMs < config.captureIntervalMs) {
+            } else if (now - lastProcessedMs < effectiveInterval) {
                 return;
             }
             lastProcessedMs = now;
@@ -475,25 +493,43 @@ public class ScreenCaptureService extends Service {
             consecutiveHits = 0;
 
             long t0 = SystemClock.elapsedRealtime();
+            boolean isSim = SimulatorActivity.isVisible;
             RideFilterParser.RideInfo rideInfo = RideFilterParser.extractFromAccessibility(svc, screenHeight);
             StringBuilder reason = new StringBuilder();
             boolean shouldAccept = RideFilterParser.shouldAccept(rideInfo, config, reason);
 
             if (!shouldAccept) {
+                if (config.autoDeclineOnFilterFail) {
+                    float useStartX = config.autoCenterOnGreenRing ? result.startXNorm : config.startXNorm;
+                    float useStartY = config.autoCenterOnGreenRing ? result.startYNorm : config.sliderYNorm;
+                    float minSafeLeft = deviceProfile != null ? Math.max(0.085f, 1.0f - deviceProfile.safeMaxEndXNorm) : RideDetector.MIN_EDGE_SAFE_DECLINE_X;
+                    float declineX = Math.max(minSafeLeft, result.declineXNorm);
+
+                    float sx = useStartX * screenWidth;
+                    float sy = useStartY * screenHeight;
+                    float ex = declineX * screenWidth;
+
+                    gestureInFlight = true;
+                    lastSwipeMs = now;
+                    String summary = "Recusando auto: " + rideInfo.rawSummary + " (" + reason + ")";
+                    BotState.recordSkipped(isSim, summary);
+                    vibrateShort();
+                    svc.performSlideGesture(sx, sy, ex, sy, config.swipeDurationMs, isSim, () -> gestureInFlight = false);
+                    return;
+                }
                 if (now - lastSkipLogMs > 2000L) {
                     lastSkipLogMs = now;
-                    BotState.skippedCount++;
                     String summary = "Ignorada: " + rideInfo.rawSummary + " (" + reason + ")";
-                    BotState.lastSummary = summary;
-                    BotState.addLog(summary);
+                    BotState.recordSkipped(isSim, summary);
                 }
                 lastSwipeMs = now - Math.max(0, config.cooldownMs - 2000);
                 return;
             }
 
+            float maxSafeEnd = deviceProfile != null ? deviceProfile.safeMaxEndXNorm : RideDetector.MAX_EDGE_SAFE_END_X;
             float useStartX = config.autoCenterOnGreenRing ? result.startXNorm : config.startXNorm;
             float useStartY = config.autoCenterOnGreenRing ? result.startYNorm : config.sliderYNorm;
-            float useEndX = Math.min(RideDetector.MAX_EDGE_SAFE_END_X,
+            float useEndX = Math.min(maxSafeEnd,
                     config.autoCenterOnGreenRing ? result.endXNorm : config.endXNorm);
             float useEndY = useStartY;
 
@@ -506,14 +542,11 @@ public class ScreenCaptureService extends Service {
             lastSwipeMs = now;
             long detectMs = SystemClock.elapsedRealtime() - t0;
 
-            BotState.acceptedCount++;
-            BotState.lastActionMs = System.currentTimeMillis();
             String msg = "Aceitando " + rideInfo.rawSummary + " [" + reason + ", " + detectMs + "ms]";
-            BotState.lastSummary = msg;
-            BotState.addLog(msg);
+            BotState.recordAccepted(isSim, msg);
             vibrateShort();
 
-            svc.performSlideGesture(sx, sy, ex, ey, config.swipeDurationMs, () -> gestureInFlight = false);
+            svc.performSlideGesture(sx, sy, ex, ey, config.swipeDurationMs, isSim, () -> gestureInFlight = false);
         } catch (Throwable t) {
             BotState.addLog("Erro ao processar frame: " + t.getMessage());
             gestureInFlight = false;
@@ -554,23 +587,30 @@ public class ScreenCaptureService extends Service {
         LinearLayout pill = new LinearLayout(this);
         pill.setOrientation(LinearLayout.HORIZONTAL);
         pill.setGravity(Gravity.CENTER_VERTICAL);
-        pill.setPadding(dp(12), dp(8), dp(10), dp(8));
+        pill.setPadding(dp(12), dp(8), dp(10), dp(10));
 
         floatingStatusLabel = new TextView(this);
-        floatingStatusLabel.setTextColor(Color.WHITE);
+        floatingStatusLabel.setTextColor(InkTheme.INK_DARK);
         floatingStatusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         floatingStatusLabel.setTypeface(null, android.graphics.Typeface.BOLD);
 
         floatingCountLabel = new TextView(this);
-        floatingCountLabel.setTextColor(Color.parseColor("#CBD5E1"));
-        floatingCountLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        floatingCountLabel.setPadding(dp(8), 0, dp(8), 0);
+        floatingCountLabel.setTextColor(Color.WHITE);
+        floatingCountLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        floatingCountLabel.setTypeface(null, android.graphics.Typeface.BOLD);
+        floatingCountLabel.setPadding(dp(7), dp(2), dp(7), dp(2));
+        floatingCountLabel.setBackground(InkTheme.createPill(this, InkTheme.INK_DARK, Color.TRANSPARENT, 8f));
+        LinearLayout.LayoutParams cntLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cntLp.setMargins(dp(8), 0, dp(6), 0);
+        floatingCountLabel.setLayoutParams(cntLp);
 
         TextView gearBtn = new TextView(this);
-        gearBtn.setText("⚙");
-        gearBtn.setTextColor(Color.WHITE);
-        gearBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        gearBtn.setPadding(dp(6), dp(2), dp(4), dp(2));
+        gearBtn.setText("≡");
+        gearBtn.setTextColor(InkTheme.INK_DARK);
+        gearBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        gearBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+        gearBtn.setPadding(dp(6), dp(1), dp(4), dp(1));
 
         pill.addView(floatingStatusLabel);
         pill.addView(floatingCountLabel);
@@ -580,28 +620,30 @@ public class ScreenCaptureService extends Service {
         floatingMenu = new LinearLayout(this);
         floatingMenu.setOrientation(LinearLayout.VERTICAL);
         floatingMenu.setVisibility(View.GONE);
-        GradientDrawable menuBg = new GradientDrawable();
-        menuBg.setColor(Color.parseColor("#EB0F172A"));
-        menuBg.setCornerRadius(dp(12));
-        menuBg.setStroke(dp(1), Color.parseColor("#334155"));
-        floatingMenu.setBackground(menuBg);
-        floatingMenu.setPadding(dp(6), dp(6), dp(6), dp(6));
+        floatingMenu.setBackground(InkTheme.createBentoCard(this, InkTheme.CARD_WHITE, InkTheme.INK_DARK, 16f, 2.5f));
+        floatingMenu.setPadding(dp(8), dp(6), dp(8), dp(10));
 
         LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        menuLp.topMargin = dp(6);
+        menuLp.topMargin = dp(4);
         floatingMenu.setLayoutParams(menuLp);
 
         floatingMenu.addView(createMenuButton("Calibrar", v -> {
-            floatingMenu.setVisibility(View.GONE);
+            toggleFloatingMenu(false);
             showCalibrationOverlay();
         }));
         floatingMenu.addView(createMenuButton("Simular", v -> {
-            floatingMenu.setVisibility(View.GONE);
+            toggleFloatingMenu(false);
             Intent sim = new Intent(this, SimulatorActivity.class);
             sim.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(sim);
+        }));
+        floatingMenu.addView(createMenuButton("Abrir App", v -> {
+            toggleFloatingMenu(false);
+            Intent open = new Intent(this, MainActivity.class);
+            open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(open);
         }));
         floatingMenu.addView(createMenuButton("Parar", v -> stopCaptureAndSelf()));
 
@@ -622,10 +664,7 @@ public class ScreenCaptureService extends Service {
         floatingParams.x = dp(10);
         floatingParams.y = Math.round(screenHeight * 0.22f);
 
-        gearBtn.setOnClickListener(v -> {
-            boolean show = floatingMenu.getVisibility() != View.VISIBLE;
-            floatingMenu.setVisibility(show ? View.VISIBLE : View.GONE);
-        });
+        gearBtn.setOnClickListener(v -> toggleFloatingMenu(floatingMenu.getVisibility() != View.VISIBLE));
 
         pill.setOnTouchListener(new View.OnTouchListener() {
             private int startX, startY;
@@ -641,6 +680,7 @@ public class ScreenCaptureService extends Service {
                         touchX = e.getRawX();
                         touchY = e.getRawY();
                         moved = false;
+                        v.animate().scaleX(0.94f).scaleY(0.94f).setDuration(80L).start();
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         int dx = Math.round(e.getRawX() - touchX);
@@ -657,7 +697,10 @@ public class ScreenCaptureService extends Service {
                         }
                         return true;
                     case MotionEvent.ACTION_UP:
-                        if (!moved) {
+                    case MotionEvent.ACTION_CANCEL:
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(200L)
+                                .setInterpolator(new OvershootInterpolator(2.0f)).start();
+                        if (e.getAction() == MotionEvent.ACTION_UP && !moved) {
                             BotState.armed = !BotState.armed;
                             BotState.addLog(BotState.armed ? "Auto-aceite ATIVADO." : "Auto-aceite PAUSADO.");
                             updateFloatingUi();
@@ -678,11 +721,25 @@ public class ScreenCaptureService extends Service {
         }
     }
 
+    private void toggleFloatingMenu(boolean show) {
+        if (floatingMenu == null) return;
+        if (show) {
+            floatingMenu.setVisibility(View.VISIBLE);
+            floatingMenu.setAlpha(0f);
+            floatingMenu.setTranslationY(-dp(6));
+            floatingMenu.animate().alpha(1f).translationY(0f).setDuration(180L)
+                    .setInterpolator(new DecelerateInterpolator()).start();
+        } else {
+            floatingMenu.setVisibility(View.GONE);
+        }
+    }
+
     private TextView createMenuButton(String label, View.OnClickListener click) {
         TextView tv = new TextView(this);
         tv.setText(label);
-        tv.setTextColor(Color.WHITE);
+        tv.setTextColor("Parar".equals(label) ? InkTheme.ACCENT_RED : InkTheme.INK_DARK);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTypeface(null, android.graphics.Typeface.BOLD);
         tv.setPadding(dp(12), dp(8), dp(12), dp(8));
         tv.setOnClickListener(click);
         return tv;
@@ -693,24 +750,26 @@ public class ScreenCaptureService extends Service {
             return;
         }
         View pill = floatingRoot.getChildAt(0);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#E60D1117"));
-        bg.setCornerRadius(dp(20));
         if (!BotState.captureContentVisible) {
-            bg.setStroke(dp(2), Color.parseColor("#F59E0B"));
+            pill.setBackground(InkTheme.createBentoCard(this, InkTheme.CARD_WHITE, InkTheme.ACCENT_AMBER, 20f, 2.5f));
             floatingStatusLabel.setText("⚠ PARCIAL");
-            floatingStatusLabel.setTextColor(Color.parseColor("#FBBF24"));
+            floatingStatusLabel.setTextColor(InkTheme.ACCENT_AMBER);
         } else if (BotState.armed) {
-            bg.setStroke(dp(2), Color.parseColor("#22C55E"));
+            pill.setBackground(InkTheme.createBentoCard(this, InkTheme.CARD_WHITE, InkTheme.INK_DARK, 20f, 2.5f));
             floatingStatusLabel.setText("● ATIVO");
-            floatingStatusLabel.setTextColor(Color.parseColor("#4ADE80"));
+            floatingStatusLabel.setTextColor(InkTheme.ACCENT_GREEN);
         } else {
-            bg.setStroke(dp(2), Color.parseColor("#F59E0B"));
+            pill.setBackground(InkTheme.createBentoCard(this, InkTheme.CARD_LIGHT, InkTheme.INK_DARK, 20f, 2.5f));
             floatingStatusLabel.setText("● PAUSA");
-            floatingStatusLabel.setTextColor(Color.parseColor("#FBBF24"));
+            floatingStatusLabel.setTextColor(InkTheme.ACCENT_AMBER);
         }
-        pill.setBackground(bg);
-        floatingCountLabel.setText("✓ " + BotState.acceptedCount);
+        floatingCountLabel.setTextColor(InkTheme.INK_ON_DARK);
+        floatingCountLabel.setBackground(InkTheme.createPill(this, InkTheme.INK_DARK, Color.TRANSPARENT, 8f));
+        if (SimulatorActivity.isVisible) {
+            floatingCountLabel.setText("SIM " + BotState.simAcceptedCount);
+        } else {
+            floatingCountLabel.setText("✓ " + BotState.realAcceptedCount);
+        }
     }
 
     private void showCalibrationOverlay() {
@@ -843,6 +902,7 @@ public class ScreenCaptureService extends Service {
 
     private void stopCapturePipelineOnly() {
         BotState.capturing = false;
+        BotState.captureStartedAtMs = 0L;
         if (virtualDisplay != null) {
             try { virtualDisplay.release(); } catch (Throwable ignored) {}
             virtualDisplay = null;

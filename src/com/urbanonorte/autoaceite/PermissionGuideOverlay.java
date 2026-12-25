@@ -18,6 +18,8 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import com.urbanonorte.autoaceite.ui.InkTheme;
+
 public final class PermissionGuideOverlay {
     public static final int GUIDE_ACCESSIBILITY = 1;
     public static final int GUIDE_RESTRICTED = 2;
@@ -50,17 +52,20 @@ public final class PermissionGuideOverlay {
         if (ctx == null) return;
         final Context appCtx = ctx.getApplicationContext();
         MAIN_HANDLER.post(() -> {
-            if (overlayView == null) {
+            if (overlayView == null && !BotState.wizardInProgress) {
                 return;
             }
             MAIN_HANDLER.removeCallbacks(TIMEOUT_RUNNABLE);
-            if (messageView != null) {
-                messageView.setText("✓ Acessibilidade ativada! Voltando ao app...");
-                messageView.setTextColor(Color.parseColor("#4ADE80"));
+            if (overlayView != null) {
+                if (messageView != null) {
+                    messageView.setText("✓ Acessibilidade ativada! Voltando ao app...");
+                    messageView.setTextColor(Color.parseColor("#4ADE80"));
+                }
+                if (actionButton != null) {
+                    actionButton.setVisibility(View.GONE);
+                }
             }
-            if (actionButton != null) {
-                actionButton.setVisibility(View.GONE);
-            }
+            long delayMs = overlayView != null ? 900L : 500L;
             MAIN_HANDLER.postDelayed(() -> {
                 dismissInternal();
                 try {
@@ -71,7 +76,7 @@ public final class PermissionGuideOverlay {
                     appCtx.startActivity(back);
                 } catch (Throwable ignored) {
                 }
-            }, 900L);
+            }, delayMs);
         });
     }
 
@@ -89,27 +94,22 @@ public final class PermissionGuideOverlay {
 
         LinearLayout card = new LinearLayout(appCtx);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(appCtx, 14), dp(appCtx, 12), dp(appCtx, 14), dp(appCtx, 12));
-
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#F20F172A"));
-        bg.setCornerRadius(dp(appCtx, 14));
-        bg.setStroke(dp(appCtx, 2), Color.parseColor(
-                guideType == GUIDE_RESTRICTED ? "#F59E0B" : "#22C55E"));
-        card.setBackground(bg);
+        card.setPadding(dp(appCtx, 14), dp(appCtx, 12), dp(appCtx, 14), dp(appCtx, 14));
+        card.setBackground(InkTheme.createBentoCard(appCtx, InkTheme.CARD_WHITE,
+                guideType == GUIDE_RESTRICTED ? InkTheme.ACCENT_AMBER : InkTheme.INK_DARK, 18f, 3f));
 
         LinearLayout topRow = new LinearLayout(appCtx);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
         topRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView titleTv = new TextView(appCtx);
-        titleTv.setTextColor(Color.WHITE);
+        titleTv.setTextColor(InkTheme.INK_DARK);
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         titleTv.setTypeface(null, Typeface.BOLD);
 
         TextView closeBtn = new TextView(appCtx);
         closeBtn.setText("✕");
-        closeBtn.setTextColor(Color.parseColor("#CBD5E1"));
+        closeBtn.setTextColor(InkTheme.INK_SOFT);
         closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         closeBtn.setPadding(dp(appCtx, 10), dp(appCtx, 2), dp(appCtx, 4), dp(appCtx, 2));
         closeBtn.setOnClickListener(v -> dismissInternal());
@@ -120,7 +120,7 @@ public final class PermissionGuideOverlay {
         card.addView(topRow);
 
         messageView = new TextView(appCtx);
-        messageView.setTextColor(Color.parseColor("#E2E8F0"));
+        messageView.setTextColor(InkTheme.INK_SOFT);
         messageView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         messageView.setPadding(0, dp(appCtx, 6), 0, dp(appCtx, 8));
         card.addView(messageView);

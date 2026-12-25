@@ -13,6 +13,7 @@ import java.util.Locale;
  */
 public final class RideDetector {
     public static final float MAX_EDGE_SAFE_END_X = 0.915f;
+    public static final float MIN_EDGE_SAFE_DECLINE_X = 0.085f;
 
     public static final class DetectionResult {
         public final boolean detected;
@@ -20,6 +21,7 @@ public final class RideDetector {
         public final float startYNorm;
         public final float endXNorm;
         public final float endYNorm;
+        public final float declineXNorm;
         public final int redCount;
         public final int centerGreenCount;
         public final int rightGreenCount;
@@ -32,6 +34,7 @@ public final class RideDetector {
                 float startYNorm,
                 float endXNorm,
                 float endYNorm,
+                float declineXNorm,
                 int redCount,
                 int centerGreenCount,
                 int rightGreenCount,
@@ -42,6 +45,7 @@ public final class RideDetector {
             this.startYNorm = startYNorm;
             this.endXNorm = endXNorm;
             this.endYNorm = endYNorm;
+            this.declineXNorm = declineXNorm;
             this.redCount = redCount;
             this.centerGreenCount = centerGreenCount;
             this.rightGreenCount = rightGreenCount;
@@ -88,7 +92,7 @@ public final class RideDetector {
                 || sliceStartY < 0 || sliceStartY >= height
                 || pixelStride < 3 || rowStride < width * pixelStride) {
             return new DetectionResult(false, hintStartXNorm, hintYNorm,
-                    Math.min(MAX_EDGE_SAFE_END_X, hintEndXNorm), hintYNorm,
+                    Math.min(MAX_EDGE_SAFE_END_X, hintEndXNorm), hintYNorm, 0.12f,
                     0, 0, 0, 0f, "invalid_buffer");
         }
 
@@ -166,7 +170,7 @@ public final class RideDetector {
 
         float safeHintEnd = Math.min(MAX_EDGE_SAFE_END_X, hintEndXNorm);
         if (sampledArea <= 0) {
-            return new DetectionResult(false, hintStartXNorm, hintYNorm, safeHintEnd, hintYNorm,
+            return new DetectionResult(false, hintStartXNorm, hintYNorm, safeHintEnd, hintYNorm, 0.12f,
                     0, 0, 0, 0f, "empty_area");
         }
 
@@ -185,10 +189,11 @@ public final class RideDetector {
             String info = String.format(Locale.US,
                     "miss counts red=%.4f cg=%.4f rg=%.4f bg=%.2f",
                     redRatio, centerGreenRatio, rightGreenRatio, brightBgRatio);
-            return new DetectionResult(false, hintStartXNorm, hintYNorm, safeHintEnd, hintYNorm,
+            return new DetectionResult(false, hintStartXNorm, hintYNorm, safeHintEnd, hintYNorm, 0.12f,
                     redCount, centerGreenCount, rightGreenCount, brightBgRatio, info);
         }
 
+        float redMeanX = (float) redSumX / redCount;
         float redMeanY = (float) redSumY / redCount;
         float centerMeanX = (float) centerSumX / centerGreenCount;
         float centerMeanY = (float) centerSumY / centerGreenCount;
@@ -204,7 +209,7 @@ public final class RideDetector {
             String info = String.format(Locale.US,
                     "miss align dRC=%.1f dCR=%.1f dRR=%.1f max=%.1f",
                     diffRC, diffCR, diffRR, maxAlignDiff);
-            return new DetectionResult(false, hintStartXNorm, hintYNorm, safeHintEnd, hintYNorm,
+            return new DetectionResult(false, hintStartXNorm, hintYNorm, safeHintEnd, hintYNorm, 0.12f,
                     redCount, centerGreenCount, rightGreenCount, brightBgRatio, info);
         }
 
@@ -232,7 +237,7 @@ public final class RideDetector {
         }
         if (probeTotal > 0 && probeNonGreen < (probeTotal + 1) / 2) {
             String info = String.format(Locale.US, "miss hollow center nonGreen=%d/%d", probeNonGreen, probeTotal);
-            return new DetectionResult(false, hintStartXNorm, hintYNorm, safeHintEnd, hintYNorm,
+            return new DetectionResult(false, hintStartXNorm, hintYNorm, safeHintEnd, hintYNorm, 0.12f,
                     redCount, centerGreenCount, rightGreenCount, brightBgRatio, info);
         }
 
@@ -243,13 +248,15 @@ public final class RideDetector {
         float rawStartXNorm = (boxCenterXNorm * 0.65f + meanCenterXNorm * 0.35f);
         float detectedStartXNorm = clampFloat(rawStartXNorm, hintStartXNorm - 0.06f, hintStartXNorm + 0.06f);
         float rightIconXNorm = rightMeanX / width;
-        // Protecao contra Painel Edge / gesto Voltar na tela curva do Samsung Galaxy S20.
+        float leftIconXNorm = redMeanX / width;
+        // Protecao contra Painel Edge / gesto Voltar em ambas as bordas.
         float detectedEndXNorm = Math.min(MAX_EDGE_SAFE_END_X, Math.max(safeHintEnd, rightIconXNorm + 0.035f));
+        float detectedDeclineXNorm = clampFloat(leftIconXNorm - 0.035f, MIN_EDGE_SAFE_DECLINE_X, 0.22f);
 
         String info = String.format(Locale.US,
-                "HIT red=%.4f cg=%.4f rg=%.4f bg=%.2f start=(%.3f,%.3f) end=(%.3f,%.3f)",
+                "HIT red=%.4f cg=%.4f rg=%.4f bg=%.2f start=(%.3f,%.3f) end=%.3f decl=%.3f",
                 redRatio, centerGreenRatio, rightGreenRatio, brightBgRatio,
-                detectedStartXNorm, detectedYNorm, detectedEndXNorm, detectedYNorm);
+                detectedStartXNorm, detectedYNorm, detectedEndXNorm, detectedDeclineXNorm);
 
         return new DetectionResult(
                 true,
@@ -257,6 +264,7 @@ public final class RideDetector {
                 detectedYNorm,
                 detectedEndXNorm,
                 detectedYNorm,
+                detectedDeclineXNorm,
                 redCount,
                 centerGreenCount,
                 rightGreenCount,

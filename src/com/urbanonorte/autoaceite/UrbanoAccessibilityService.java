@@ -22,6 +22,7 @@ public class UrbanoAccessibilityService extends AccessibilityService {
         instance = this;
         BotState.accessibilityConnected = true;
         BotState.addLog("Serviço de Acessibilidade conectado.");
+        SetupNotificationHelper.cancel(this);
         PermissionGuideOverlay.onAccessibilityConnected(this);
     }
 
@@ -89,15 +90,29 @@ public class UrbanoAccessibilityService extends AccessibilityService {
             final float endY,
             final int durationMs,
             final Runnable onDone) {
+        performSlideGesture(startX, startY, endX, endY, durationMs, SimulatorActivity.isVisible, onDone);
+    }
+
+    public void performSlideGesture(
+            final float startX,
+            final float startY,
+            final float endX,
+            final float endY,
+            final int durationMs,
+            final boolean isSimulation,
+            final Runnable onDone) {
 
         mainHandler.post(() -> {
             try {
                 final int clampedDuration = Math.max(60, Math.min(800, durationMs));
                 int screenW = getResources().getDisplayMetrics().widthPixels;
-                final float safeEndX = screenW > 0 ? Math.min(endX, screenW * 0.92f) : endX;
+                final float safeEndX = screenW > 0
+                        ? Math.max(screenW * 0.085f, Math.min(endX, screenW * 0.92f))
+                        : endX;
+                final float dir = safeEndX >= startX ? 1.0f : -1.0f;
                 final Path anchorPath = new Path();
                 anchorPath.moveTo(startX, startY);
-                anchorPath.lineTo(startX + 1.0f, startY);
+                anchorPath.lineTo(startX + dir, startY);
 
                 final GestureDescription.StrokeDescription anchorStroke =
                         new GestureDescription.StrokeDescription(anchorPath, 0L, 20L, true);
@@ -111,7 +126,7 @@ public class UrbanoAccessibilityService extends AccessibilityService {
                     public void onCompleted(GestureDescription gestureDescription) {
                         try {
                             Path movePath = new Path();
-                            movePath.moveTo(startX + 1.0f, startY);
+                            movePath.moveTo(startX + dir, startY);
                             float midX = (startX + safeEndX) * 0.5f;
                             movePath.quadTo(midX, startY + 2.0f, safeEndX, endY);
 
@@ -125,7 +140,7 @@ public class UrbanoAccessibilityService extends AccessibilityService {
                             boolean moveDispatched = dispatchGesture(moveGesture, new GestureResultCallback() {
                                 @Override
                                 public void onCompleted(GestureDescription gd2) {
-                                    BotState.addLog(String.format(Locale.US,
+                                    BotState.addChannelLog(isSimulation, String.format(Locale.US,
                                             "Arrasto concluído (%.0f,%.0f -> %.0f,%.0f em %dms)",
                                             startX, startY, safeEndX, endY, clampedDuration));
                                     if (onDone != null) onDone.run();
@@ -133,34 +148,34 @@ public class UrbanoAccessibilityService extends AccessibilityService {
 
                                 @Override
                                 public void onCancelled(GestureDescription gd2) {
-                                    BotState.addLog("Arrasto cancelado na fase de deslize.");
+                                    BotState.addChannelLog(isSimulation, "Arrasto cancelado na fase de deslize.");
                                     if (onDone != null) onDone.run();
                                 }
                             }, mainHandler);
 
                             if (!moveDispatched) {
-                                BotState.addLog("Falha ao despachar continuação do arrasto.");
+                                BotState.addChannelLog(isSimulation, "Falha ao despachar continuação do arrasto.");
                                 if (onDone != null) onDone.run();
                             }
                         } catch (Throwable t) {
-                            BotState.addLog("Erro no arrasto (fase 2): " + t.getMessage());
+                            BotState.addChannelLog(isSimulation, "Erro no arrasto (fase 2): " + t.getMessage());
                             if (onDone != null) onDone.run();
                         }
                     }
 
                     @Override
                     public void onCancelled(GestureDescription gestureDescription) {
-                        BotState.addLog("Arrasto cancelado na ancoragem inicial.");
+                        BotState.addChannelLog(isSimulation, "Arrasto cancelado na ancoragem inicial.");
                         if (onDone != null) onDone.run();
                     }
                 }, mainHandler);
 
                 if (!accepted) {
-                    BotState.addLog("Sistema recusou o gesto de arrasto.");
+                    BotState.addChannelLog(isSimulation, "Sistema recusou o gesto de arrasto.");
                     if (onDone != null) onDone.run();
                 }
             } catch (Throwable t) {
-                BotState.addLog("Erro ao executar gesto: " + t.getMessage());
+                BotState.addChannelLog(isSimulation, "Erro ao executar gesto: " + t.getMessage());
                 if (onDone != null) onDone.run();
             }
         });

@@ -29,12 +29,17 @@ echo "[build] 1/6 aapt2 compile..."
 aapt2 compile --dir res -o build/res.zip
 
 echo "[build] 2/6 aapt2 link..."
+ASSET_ARGS=()
+if [ -d assets ]; then
+    ASSET_ARGS=(-A assets)
+fi
 aapt2 link \
     -I "$ANDROID_JAR" \
     --manifest AndroidManifest.xml \
     --java build/gen \
     -o build/unsigned.apk \
     build/res.zip \
+    "${ASSET_ARGS[@]}" \
     --auto-add-overlay
 
 echo "[build] 3/6 javac..."

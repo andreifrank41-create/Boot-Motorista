@@ -32,6 +32,8 @@ public class SimulatorActivity extends Activity {
     private TextView priceView;
     private TextView distView;
     private TextView surgeView;
+    private TextView paymentChipView;
+    private TextView sourceChipView;
     private TextView resultBanner;
     private MockSlideToAcceptView sliderView;
     private LinearLayout cardContainer;
@@ -97,9 +99,9 @@ public class SimulatorActivity extends Activity {
         LinearLayout presetRow = new LinearLayout(this);
         presetRow.setOrientation(LinearLayout.HORIZONTAL);
         presetRow.setPadding(0, dp(8), 0, 0);
-        presetRow.addView(makePresetBtn("R$ 35,90\n50m", v -> showOffer("R$ 35,90", "50m", "1.4x")));
-        presetRow.addView(makePresetBtn("R$ 8,50\n4,5 km", v -> showOffer("R$ 8,50", "4,5 km", "1.0x")));
-        presetRow.addView(makePresetBtn("Nova\nR$ 22,40", v -> showOffer("R$ 22,40", "1,2 km", "1.2x")));
+        presetRow.addView(makePresetBtn("R$ 35,90\n50m • Pix", v -> showOffer("R$ 35,90", "50m", "1.4x", "Pix", "App")));
+        presetRow.addView(makePresetBtn("R$ 24,00\nDinheiro", v -> showOffer("R$ 24,00", "800m", "1.2x", "Dinheiro", "Via central")));
+        presetRow.addView(makePresetBtn("R$ 8,50\n4,5 km", v -> showOffer("R$ 8,50", "4,5 km", "1.0x", "Cartão", "App")));
         presetRow.addView(makePresetBtn("Voltar", v -> finish()));
         topControls.addView(presetRow);
 
@@ -182,8 +184,10 @@ public class SimulatorActivity extends Activity {
         chips.setGravity(Gravity.CENTER);
         chips.setPadding(0, dp(12), 0, dp(6));
         chips.addView(makeChip("Comum"));
-        chips.addView(makeChip("Dinheiro"));
-        chips.addView(makeChip("Via central"));
+        paymentChipView = makeChip("Pix");
+        sourceChipView = makeChip("App");
+        chips.addView(paymentChipView);
+        chips.addView(sourceChipView);
         infoPart.addView(chips);
 
         cardContainer.addView(infoPart, new LinearLayout.LayoutParams(
@@ -194,13 +198,14 @@ public class SimulatorActivity extends Activity {
             public void onAccepted() {
                 settled = true;
                 showBanner("CORRIDA ACEITA! (" + priceView.getText() + ")", "#16A34A");
-                BotState.addLog("Simulador confirmou: corrida ACEITA por arrasto!");
+                BotState.addSimLog("Simulador confirmou: corrida ACEITA por arrasto!");
             }
 
             @Override
             public void onDeclined() {
                 settled = true;
-                showBanner("CORRIDA RECUSADA", "#DC2626");
+                showBanner("CORRIDA RECUSADA (" + paymentChipView.getText() + ")", "#DC2626");
+                BotState.addSimLog("Simulador confirmou: corrida RECUSADA por arrasto p/ esquerda!");
             }
         });
         cardContainer.addView(sliderView, new LinearLayout.LayoutParams(
@@ -224,7 +229,7 @@ public class SimulatorActivity extends Activity {
         });
 
         setContentView(root);
-        showOffer("R$ 35,90", "50m", "1.4x");
+        showOffer("R$ 35,90", "50m", "1.4x", "Pix", "App");
     }
 
     @Override
@@ -232,6 +237,7 @@ public class SimulatorActivity extends Activity {
         super.onResume();
         isVisible = true;
         BotState.activePackage = getPackageName();
+        BotState.notifyChanged();
         if (!settled) {
             handler.removeCallbacks(timerRunnable);
             handler.postDelayed(timerRunnable, 1000L);
@@ -241,16 +247,19 @@ public class SimulatorActivity extends Activity {
     @Override
     protected void onPause() {
         isVisible = false;
+        BotState.notifyChanged();
         handler.removeCallbacks(timerRunnable);
         super.onPause();
     }
 
-    private void showOffer(String price, String dist, String surge) {
+    private void showOffer(String price, String dist, String surge, String payment, String source) {
         settled = false;
         secondsLeft = 15;
         priceView.setText(price);
         distView.setText(dist);
         surgeView.setText("⚡ " + surge);
+        paymentChipView.setText(payment);
+        sourceChipView.setText(source);
         resultBanner.setVisibility(View.GONE);
         sliderView.reset();
         sliderView.setSecondsLeft(15, 15);
